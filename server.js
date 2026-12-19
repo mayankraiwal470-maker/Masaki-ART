@@ -1,141 +1,230 @@
-import "dotenv/config";
-import express from "express";
-import multer from "multer";
-import rateLimit from "express-rate-limit";
-import OpenAI from "openai";
-import path from "path";
-import { fileURLToPath } from "url";
+const express = require("express");
+const path = require("path");
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
-const port = Number(process.env.PORT || 3000);
-const model = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+const PORT = process.env.PORT || 3000;
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 10 * 1024 * 1024, files: 2 },
-  fileFilter: (_req, file, cb) => {
-    const allowed = ["image/jpeg", "image/png", "image/webp"];
-    cb(allowed.includes(file.mimetype) ? null : new Error("Please upload a JPG, PNG, or WEBP image."), allowed.includes(file.mimetype));
-  }
+app.use(express.json({ limit: "12mb" }));
+
+// MASAKI ART files are kept in the project root.
+app.use(express.static(__dirname));
+
+app.get("/", (_req, res) => {
+  res.sendFile(path.join(__dirname, "index.html"));
 });
 
-const aiLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  limit: 10,
-  standardHeaders: "draft-7",
-  legacyHeaders: false,
-  message: { error: "Too many AI requests. Please wait a minute and try again." }
+app.get("/index.html", (_req, res) => {
+  res.sendFile(path.join(__dirname, "index.html"));
 });
 
-function getClient() {
-  if (!process.env.OPENAI_API_KEY) {
-    const error = new Error("The server owner must add OPENAI_API_KEY to the .env file.");
-    error.status = 503;
-    throw error;
+function getBearerToken(req) {
+  const header = req.headers.authorization || "";
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : "";
+}
+
+async function getSupabaseUser(accessToken) {
+  const supabaseUrl = process.env.SUPABASE_URL;
+  const anonKey = process.env.SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !anonKey) {
+    throw new Error("Supabase environment variables are not configured.");
   }
-  return new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-}
 
-function imageData(file) {
-  return `data:${file.mimetype};base64,${file.buffer.toString("base64")}`;
-}
-
-function extractText(response) {
-  if (response.output_text) return response.output_text;
-  for (const item of response.output || []) {
-    for (const content of item.content || []) {
-      if (content.type === "output_text") return content.text;
+  const response = await fetch(
+    `${supabaseUrl.replace(/\/$/, "")}/auth/v1/user`,
+    {
+      method: "GET",
+      headers: {
+        apikey: anonKey,
+        Authorization: `Bearer ${accessToken}`,
+      },
     }
+  );
+
+  if (!response.ok) return null;
+  return response.json();
+}
+
+async function requireSignedIn(req, res, next) {
+  try {
+    const token = getBearerToken(req);
+    if (!token) {
+      return res.status(401).json({
+        ok: false,
+        error: "Please sign in first.",
+      });
+    }
+
+    const user = await getSupabaseUser(token);
+    if (!user || !user.id) {
+      return res.status(401).json({
+        ok: false,
+        error: "Your session is invalid or has expired. Please sign in again.",
+      });
+    }
+
+    req.user = user;
+    req.accessToken = token;
+    next();
+  } catch (error) {
+    console.error("Supabase authentication error:", error.message);
+    res.status(500).json({
+      ok: false,
+      error: "Authentication service is temporarily unavailable.",
+    });
   }
-  throw new Error("The AI returned no text.");
 }
 
-function parseJson(text) {
-  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  return JSON.parse(cleaned);
+function requireOwner(req, res, next) {
+  const ownerEmail = (process.env.OWNER_EMAIL || "").trim().toLowerCase();
+  const userEmail = (req.user?.email || "").trim().toLowerCase();
+
+  if (!ownerEmail) {
+    return res.status(500).json({
+      ok: false,
+      error: "OWNER_EMAIL is not configured on the server.",
+    });
+  }
+
+  if (!userEmail || userEmail !== ownerEmail) {
+    return res.status(403).json({
+      ok: false,
+      error: "Owner access only.",
+    });
+  }
+
+  next();
 }
 
-app.use(express.static(path.join(__dirname, "public")));
+async function askOpenAI(instructions, input) {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    throw new Error("OPENAI_API_KEY is not configured.");
+  }
+
+  const response = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gpt-4.1-mini",
+      instructions,
+      input,
+    }),
+  });
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    console.error("OpenAI API error:", data);
+    throw new Error(data.error?.message || "The AI service request failed.");
+  }
+
+  const outputText =
+    data.output_text ||
+    (Array.isArray(data.output)
+      ? data.output
+          .flatMap((item) => item.content || [])
+          .filter((item) => item.type === "output_text")
+          .map((item) => item.text)
+          .join("\n")
+      : "");
+
+  return outputText || "Sorry, I could not prepare a response. Please try again.";
+}
+
+// Basic status check.
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, aiConfigured: Boolean(process.env.OPENAI_API_KEY), model });
-});
-
-app.post("/api/analyze", aiLimiter, upload.single("image"), async (req, res, next) => {
-  try {
-    if (!req.file) return res.status(400).json({ error: "Upload a reference image first." });
-    const medium = String(req.body.medium || "Watercolor").slice(0, 50);
-    const level = String(req.body.level || "Beginner").slice(0, 30);
-    const language = String(req.body.language || "English").slice(0, 30);
-
-    const response = await getClient().responses.create({
-      model,
-      instructions: `You are Artist Academy, a careful and encouraging visual-art teacher. Analyze the actual uploaded image, not an imagined generic example. Be honest about uncertainty; do not invent objects or details. Give safe, age-appropriate art instruction. Respond in ${language}. Return valid JSON only, matching the requested schema. Avoid medical, identity, or sensitive inferences about people.`,
-      input: [{
-        role: "user",
-        content: [
-          { type: "input_text", text: `Analyze this exact reference image and teach a ${level} student to recreate it using ${medium}. Identify visible subjects and objects; main and secondary colors; likely light direction only if visually inferable; highlights, shadows, foreground, background; composition, relative proportions, textures, and portrait skin-tone color families only when applicable. Give practical medium-specific instructions. For watercolor include approximate pigment-to-water guidance as ranges and explain that brands/pigments vary. For other media give relevant material guidance. Return JSON with this exact structure:
-{
- "title": "short lesson title",
- "analysis": "specific visual analysis grounded in the image",
- "palette": ["visible color and where it appears"],
- "composition": "specific layout and proportion observations",
- "light_and_shadow": "observed lighting; say unclear if unclear",
- "steps": [{"title":"step heading","instruction":"specific actionable instructions","visual_description":"what the learner should look for or sketch in this step"}],
- "materials": ["materials"],
- "watercolor_mix_notes": ["only if watercolor; otherwise empty array"],
- "layering_and_drying": "medium-specific advice",
- "mistakes": ["specific likely mistakes to avoid"],
- "uncertainties": ["details that cannot be confidently determined from this image"]
-}
-Create 6 to 9 steps. Mention locations relative to the image (for example upper-left, center, foreground). Never claim to have generated a visual demonstration image.`
-          },
-          { type: "input_image", image_url: imageData(req.file), detail: "high" }
-        ]
-      }],
-      max_output_tokens: 2200
-    });
-
-    const data = parseJson(extractText(response));
-    if (!Array.isArray(data.steps) || typeof data.analysis !== "string") {
-      return res.status(502).json({ error: "AI response did not match the expected lesson format." });
-    }
-    res.json(data);
-  } catch (error) { next(error); }
-});
-
-app.post("/api/feedback", aiLimiter, upload.fields([{ name: "reference", maxCount: 1 }, { name: "artwork", maxCount: 1 }]), async (req, res, next) => {
-  try {
-    const reference = req.files?.reference?.[0];
-    const artwork = req.files?.artwork?.[0];
-    if (!reference || !artwork) return res.status(400).json({ error: "Both the reference and finished artwork are required." });
-    const medium = String(req.body.medium || "unspecified").slice(0, 50);
-
-    const response = await getClient().responses.create({
-      model,
-      instructions: "You are a supportive art teacher. Compare the two supplied images: first is the reference, second is the student's artwork. Give constructive, specific feedback without harsh judgments. Do not pretend the images are identical or infer the student's age, identity, or personal traits. Return valid JSON only.",
-      input: [{
-        role: "user",
-        content: [
-          { type: "input_text", text: `Compare the student's ${medium} artwork (second image) with the reference (first image). Return JSON:
-{"overall":"brief balanced summary","proportions":"specific comparison","colors":"specific comparison","shading":"specific comparison","composition":"specific comparison","technique":"medium-specific observations","suggestions":["3 to 5 prioritized next steps"]}
-Only comment on differences actually visible. If an area is hard to compare, say so.` },
-          { type: "input_image", image_url: imageData(reference), detail: "high" },
-          { type: "input_image", image_url: imageData(artwork), detail: "high" }
-        ]
-      }],
-      max_output_tokens: 1500
-    });
-    res.json(parseJson(extractText(response)));
-  } catch (error) { next(error); }
-});
-
-app.use((err, _req, res, _next) => {
-  console.error("Request error:", err.message);
-  const status = err.status || (err instanceof multer.MulterError ? 400 : 500);
-  res.status(status).json({
-    error: status === 500 ? "The AI request failed. Check the server logs and API configuration." : err.message
+  res.json({
+    ok: true,
+    app: "MASAKI ART",
+    status: "running",
   });
 });
 
-app.listen(port, () => console.log(`Artist Academy running at http://localhost:${port}`));
+// AI art lesson endpoint.
+app.post("/api/lesson", requireSignedIn, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const topic =
+      body.topic ||
+      body.prompt ||
+      body.subject ||
+      body.message ||
+      "Beginner drawing lesson";
+
+    const level = body.level || body.skillLevel || "beginner";
+    const language = body.language || "English";
+
+    const answer = await askOpenAI(
+      "You are MASAKI ART, a friendly and patient art teacher. " +
+        "Teach step by step. Keep the lesson practical, encouraging, and suitable for the learner's level. " +
+        "Use clear headings and short steps. Reply in the requested language.",
+      `Create an art lesson about: ${topic}\nLearner level: ${level}\nLanguage: ${language}`
+    );
+
+    res.json({ ok: true, lesson: answer, response: answer });
+  } catch (error) {
+    console.error("Lesson error:", error.message);
+    res.status(500).json({
+      ok: false,
+      error: "The lesson could not be created right now. Please try again.",
+    });
+  }
+});
+
+// Artwork feedback endpoint.
+app.post("/api/feedback", requireSignedIn, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const description =
+      body.description ||
+      body.prompt ||
+      body.message ||
+      "Please give general drawing feedback.";
+
+    const answer = await askOpenAI(
+      "You are MASAKI ART, a kind and constructive art teacher. " +
+        "Give specific, helpful feedback about composition, shapes, line quality, color, shading, and one or two next steps. " +
+        "Be encouraging and do not be harsh.",
+      `Give feedback on this artwork or description:\n${description}`
+    );
+
+    res.json({ ok: true, feedback: answer, response: answer });
+  } catch (error) {
+    console.error("Feedback error:", error.message);
+    res.status(500).json({
+      ok: false,
+      error: "Artwork feedback is unavailable right now. Please try again.",
+    });
+  }
+});
+
+// Return the signed-in user's basic profile to the owner dashboard.
+app.get("/api/owner/me", requireSignedIn, requireOwner, (req, res) => {
+  res.json({
+    ok: true,
+    user: {
+      id: req.user.id,
+      email: req.user.email,
+    },
+  });
+});
+
+// Owner-only API area. Keep owner tools behind both Supabase sign-in
+// and the OWNER_EMAIL check.
+app.use("/api/owner", requireSignedIn, requireOwner);
+
+app.use((req, res) => {
+  if (req.path.startsWith("/api/")) {
+    return res.status(404).json({ ok: false, error: "API route not found." });
+  }
+  res.status(404).send("Page not found.");
+});
+
+app.listen(PORT, () => {
+  console.log(`MASAKI ART server is running on port ${PORT}`);
+});
